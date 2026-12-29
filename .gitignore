@@ -1,0 +1,22 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+*.tsbuildinfo
+
+# environment (secrets, কখনো commit করবে না)
+.env
+.env.*
+!.env.example
+
+# drizzle generated migration SQL is committed; only meta cache is ignored
+# (nothing to add yet)
+
+# test & coverage
+coverage/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
