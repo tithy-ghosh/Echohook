@@ -4,10 +4,15 @@
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "echo \"no tests yet\" && exit 0",
     "lint": "echo \"lint not configured yet\" && exit 0"
+  },
+  "dependencies": {
+    "zod": "^3.23.8"
   }
 }
