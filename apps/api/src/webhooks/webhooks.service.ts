@@ -1,9 +1,12 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull, or } from 'drizzle-orm';
+import type { Queue } from 'bullmq';
+import { EVENT_STATUS, type DeliveryJobData } from '@webhook-relay/shared';
 import { DRIZZLE } from '../database/database.module';
 import type { Db } from '../database/types';
-import { events } from '../database/schema';
+import { events, routes } from '../database/schema';
 import { getHeader, HeaderMap } from '../common/headers';
+import { DELIVERY_QUEUE } from '../queue/queue.module';
 
 // Never store credentials sent by the sender.
 const DROPPED_HEADERS = ['authorization', 'cookie', 'set-cookie'];
@@ -16,7 +19,10 @@ export interface IngestInput {
 
 @Injectable()
 export class WebhooksService {
-  constructor(@Inject(DRIZZLE) private readonly db: Db) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: Db,
+    @Inject(DELIVERY_QUEUE) private readonly queue: Queue<DeliveryJobData>,
+  ) {}
 
   async ingest(input: IngestInput): Promise<{ eventId: string; duplicate: boolean }> {
     const externalId = getHeader(input.headers, 'x-webhook-id');
@@ -26,15 +32,15 @@ export class WebhooksService {
 
     const rawText = input.rawBody.toString('utf8');
     const payload = safeParseJson(rawText);
+    const eventType = extractType(payload);
 
-    // INSERT ... ON CONFLICT DO NOTHING: the database decides if this is a duplicate.
-    // This is safer than "check first, then insert", because two requests can race.
+    // The database decides about duplicates. Two identical requests can race, and this still holds.
     const inserted = await this.db
       .insert(events)
       .values({
         sourceId: input.sourceId,
         externalId,
-        eventType: extractType(payload),
+        eventType,
         headers: sanitizeHeaders(input.headers),
         rawBody: rawText,
         payload,
@@ -43,10 +49,12 @@ export class WebhooksService {
       .returning({ id: events.id });
 
     if (inserted.length > 0) {
-      return { eventId: inserted[0].id, duplicate: false };
+      const eventId = inserted[0].id;
+      await this.dispatch(eventId, input.sourceId, eventType);
+      return { eventId, duplicate: false };
     }
 
-    // Duplicate: return the original event id, so the sender sees a stable answer.
+    // Duplicate: return the original id. No new job is created.
     const [existing] = await this.db
       .select({ id: events.id })
       .from(events)
@@ -54,6 +62,44 @@ export class WebhooksService {
       .limit(1);
 
     return { eventId: existing.id, duplicate: true };
+  }
+
+  /** Find matching routes, create one job per route, then update the event status. */
+  private async dispatch(eventId: string, sourceId: string, eventType: string | null) {
+    // Route with no eventType matches everything. Otherwise the types must be equal.
+    const typeMatch = eventType
+      ? or(isNull(routes.eventType), eq(routes.eventType, eventType))
+      : isNull(routes.eventType);
+
+    const matching = await this.db
+      .select({ id: routes.id })
+      .from(routes)
+      .where(and(eq(routes.sourceId, sourceId), eq(routes.isActive, true), typeMatch));
+
+    if (matching.length === 0) {
+      await this.setStatus(eventId, EVENT_STATUS.UNROUTED);
+      return;
+    }
+
+    // jobId is fixed per (event, route). BullMQ ignores a second job with the same id.
+    await this.queue.addBulk(
+      matching.map((route) => ({
+        name: 'deliver',
+        data: { eventId, routeId: route.id },
+        opts: {
+          jobId: `${eventId}-${route.id}`,
+          attempts: 1,          // Phase 2: one try. Phase 3 adds retry with backoff.
+          removeOnComplete: { age: 86400, count: 1000 },
+          removeOnFail: false,  // failed jobs stay for inspection
+        },
+      })),
+    );
+
+    await this.setStatus(eventId, EVENT_STATUS.QUEUED);
+  }
+
+  private async setStatus(eventId: string, status: string) {
+    await this.db.update(events).set({ status }).where(eq(events.id, eventId));
   }
 }
 

@@ -7,6 +7,8 @@
   },
   "scripts": {
     "dev:api": "pnpm --filter api dev",
+    "dev:worker": "pnpm --filter worker dev",
+    "dev:target": "pnpm --filter demo-target dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "lint": "pnpm -r lint"
